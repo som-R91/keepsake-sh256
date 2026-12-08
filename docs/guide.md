@@ -304,12 +304,14 @@ python3 steps/08_merge.py ... --finish --apply
 | Same path, different content | Both kept; the incoming file and its Live Photo partner get ` (2)`. The report says when only the metadata differs. |
 | Name differs only in upper/lower case | Treated as the same path. |
 | Same content at a different path | Both kept and listed, or set aside with `--dedupe-across-paths remove` (incoming copy in a later month only). |
+| Same picture, different metadata, at a different path | Both kept; listed in the report. Found by comparing the picture data only (exiftool `ImageDataHash`), so it catches a photo whose date or album keywords differ and that landed in another month or folder. |
 
 | Option | Default | What it does |
 | --- | --- | --- |
 | `--copy` | off | Copy and checksum instead of moving (different drives). |
 | `--on-conflict` | `rename` | `stop` halts at the first conflict. |
 | `--dedupe-across-paths` | `report` | `report` or `remove`. |
+| `--same-picture-check` | `name` | How to look for the same picture with different metadata at another path: `name` compares files with the same name (ignoring the folder and a ` (2)` counter), `all` reads the picture data of every photo and video in both libraries (slow on a large library), `off` skips it. |
 | `--finish` | off | Re-check each set-aside file byte for byte against its twin, delete it, and remove the empty source. |
 
 **Why not plain rsync?** When the same path holds different content, rsync replaces it (or skips it with `--ignore-existing`, and deleting the source then loses it). And rsync doesn't know that exFAT and Windows ignore case, so `IMG_1.JPG` arriving over `img_1.jpg` overwrites it. If you use rsync anyway: `rsync -rt --checksum --dry-run --itemize-changes SRC/ DEST/` to preview, and `--backup --backup-dir=DEST/_merge-replaced` to keep anything replaced.

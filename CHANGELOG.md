@@ -11,3 +11,4 @@ First version.
 - Per-file checks after every metadata write, with automatic restore on failure.
 - Space review and per-file choice (copy, none, alias, shortcut) for photos in several albums.
 - End-to-end tests on a generated fake Takeout library.
+- Step 8 merge flags the same picture with different metadata at a different path, not only at the same path (`--same-picture-check name|all|off`).
