@@ -4,12 +4,13 @@ from __future__ import annotations
 import argparse
 import collections
 import os
+import re
 import shutil
 import sys
 from pathlib import Path
 
 from .common import (UI, run_main, fold, nfc, is_junk, sha256_file, write_csv, read_csv, human_size, now_stamp,
-                     clean_dropped_path, PENDING_DIR)
+                     clean_dropped_path, PENDING_DIR, media_kind)
 from .s5_organize import split_stem, safe_move, same_drive
 from .common import ExifTool
 
@@ -31,16 +32,59 @@ def walk(top: Path):
 _ET = []
 
 
-def same_picture(a: Path, b: Path) -> bool:
+class PictureHasher:
+    """exiftool ImageDataHash (SHA-256 of the picture or video data only, not the metadata), cached."""
+
+    BATCH = 200
+
+    def __init__(self):
+        self.cache = {}
+        self.failed = None      # error text if exiftool could not be used
+
+    def prime(self, paths, ui=None, label="pictures read"):
+        todo = [p for p in dict.fromkeys(str(p) for p in paths) if p not in self.cache]
+        for i in range(0, len(todo), self.BATCH):
+            chunk = todo[i:i + self.BATCH]
+            found = {}
+            if self.failed is None:
+                try:
+                    if not _ET:
+                        _ET.append(ExifTool(os.environ.get("EXIFTOOL", "exiftool")))
+                    data, _ = _ET[0].read_json(chunk, ["ImageDataHash"], extra=["-api", "ImageHashType=SHA256"])
+                    for d in data:
+                        key = os.path.normcase(os.path.normpath(str(d.get("SourceFile", ""))))
+                        found[key] = d.get("File:ImageDataHash")
+                except (Exception, SystemExit) as e:
+                    self.failed = str(e) or e.__class__.__name__
+            for q in chunk:
+                self.cache[q] = found.get(os.path.normcase(os.path.normpath(q)))
+            if ui is not None:
+                ui.progress(min(i + self.BATCH, len(todo)), len(todo), label)
+
+    def __call__(self, p: Path):
+        self.prime([p])
+        return self.cache[str(p)]
+
+
+def same_picture(a: Path, b: Path, ph=None) -> bool:
     """True when exiftool says both files hold the same picture or video data."""
-    try:
-        if not _ET:
-            _ET.append(ExifTool(os.environ.get("EXIFTOOL", "exiftool")))
-        data, _ = _ET[0].read_json([a, b], ["ImageDataHash"], extra=["-api", "ImageHashType=SHA256"])
-        hs = [d.get("File:ImageDataHash") for d in data]
-        return len(hs) == 2 and hs[0] is not None and hs[0] == hs[1]
-    except (Exception, SystemExit):
-        return False
+    ph = ph or PictureHasher()
+    ha = ph(a)
+    return ha is not None and ha == ph(b)
+
+
+def base_key(rel: str):
+    """Folded name without its folder and without a ' (N)' counter: 'x/IMG_1 (2).jpg' -> ('img_1', '.jpg')."""
+    stem, rest = split_stem(rel.rsplit("/", 1)[-1])
+    m = re.match(r"^(.*?) \(\d+\)$", stem)
+    if m:
+        stem = m.group(1)
+    return fold(stem), fold(rest)
+
+
+def is_media(rel: str) -> bool:
+    return (not rel.startswith("_takeout-metadata/") and not rel.startswith(PENDING_DIR + "/")
+            and media_kind(rel) in ("photo", "video"))
 
 
 class Hasher:
@@ -54,9 +98,10 @@ class Hasher:
         return self.cache[k]
 
 
-def plan_merge(src: Path, dst: Path, on_conflict: str, dedupe: str, ui):
+def plan_merge(src: Path, dst: Path, on_conflict: str, dedupe: str, ui, picture_check: str = "name"):
     S, D = walk(src), walk(dst)
     h = Hasher()
+    ph = PictureHasher()
     d_sizes = collections.defaultdict(list)
     for k, (rel, size) in D.items():
         d_sizes[size].append(rel)
@@ -99,7 +144,7 @@ def plan_merge(src: Path, dst: Path, on_conflict: str, dedupe: str, ui):
                 i += 1
             for (k, rel, size), c in zip(members, cand):
                 note = "renamed: a different file has this name"
-                if k in D and same_picture(src / rel, dst / D[k][0]):
+                if k in D and same_picture(src / rel, dst / D[k][0], ph):
                     note = "renamed: same picture as " + D[k][0] + " but different metadata"
                 actions.append(("move", rel, c, note))
                 taken.add(fold(c))
@@ -130,10 +175,68 @@ def plan_merge(src: Path, dst: Path, on_conflict: str, dedupe: str, ui):
                     continue
             new.append(a)
         actions = new
+    same_pics = find_same_pictures(src, dst, D, actions, dupes, ph, picture_check, ui)
+    if same_pics:
+        actions = [(a[0], a[1], a[2], same_pics[a[1]]) if a[0] == "move" and a[1] in same_pics else a
+                   for a in actions]
+    if ph.failed:
+        ui.warn(f"Could not compare picture data with exiftool ({ph.failed}); "
+                "files with the same picture but different metadata are not flagged.")
     return actions, dupes, h
 
 
-def run(src: Path, dst: Path, ui: UI, apply=False, copy=False, on_conflict="rename", dedupe="report", work=None):
+def find_same_pictures(src, dst, D, actions, dupes, ph, picture_check, ui):
+    """Incoming files whose picture data matches a destination file at a different path.
+
+    Same-path clashes are handled while planning. Here the incoming file and the destination file
+    have different bytes (identical files are already in `dupes`) but the same ImageDataHash: the
+    same photo with different metadata, often moved to another month because its date differs.
+    `name` compares only files with the same name (ignoring folder and a ' (N)' counter);
+    `all` reads the picture data of every photo and video in both libraries.
+    Returns {source relpath: note}.
+    """
+    if picture_check == "off":
+        return {}
+    identical = {r for r, _ in dupes}
+    cands = [a for a in actions
+             if a[0] == "move" and "same picture" not in a[3] and a[1] not in identical and is_media(a[1])]
+    if not cands:
+        return {}
+    d_media = [rel for rel, _ in D.values() if is_media(rel)]
+    pairs = []          # (incoming action, [destination candidates])
+    if picture_check == "all":
+        pairs = [(a, d_media) for a in cands]
+    else:
+        by_name = collections.defaultdict(list)
+        for rel in d_media:
+            by_name[base_key(rel)].append(rel)
+        pairs = [(a, by_name[base_key(a[1])]) for a in cands if base_key(a[1]) in by_name]
+    if not pairs:
+        return {}
+    ui.say("Comparing picture data to find the same picture with different metadata...")
+    ph.prime([src / a[1] for a, _ in pairs], ui, "incoming pictures read")
+    pairs = [(a, ds) for a, ds in pairs if ph(src / a[1]) is not None]
+    d_needed = d_media if picture_check == "all" else sorted({d for _, ds in pairs for d in ds})
+    ph.prime([dst / d for d in d_needed], ui, "destination pictures read")
+    index = collections.defaultdict(list)
+    for d in d_needed:
+        hv = ph(dst / d)
+        if hv is not None:
+            index[hv].append(d)
+    out = {}
+    for a, ds in pairs:
+        hv = ph(src / a[1])
+        match = [d for d in index.get(hv, []) if fold(d) != fold(a[1])]
+        if not match:
+            continue
+        twin = sorted(match)[0]
+        note = f"same picture as {twin} but different metadata"
+        out[a[1]] = f"{a[3]}; {note}" if a[3] else note
+    return out
+
+
+def run(src: Path, dst: Path, ui: UI, apply=False, copy=False, on_conflict="rename", dedupe="report", work=None,
+        picture_check="name"):
     ui.heading("Step 8: Merge libraries")
     if not src.is_dir() or not dst.is_dir():
         raise SystemExit("Both --source and --dest must be existing folders.")
@@ -147,7 +250,7 @@ def run(src: Path, dst: Path, ui: UI, apply=False, copy=False, on_conflict="rena
     ui.logf = logf
     ui.say(f"Source (emptied): {src}")
     ui.say(f"Destination:      {dst}")
-    actions, dupes, h = plan_merge(src, dst, on_conflict, dedupe, ui)
+    actions, dupes, h = plan_merge(src, dst, on_conflict, dedupe, ui, picture_check)
     moves = [a for a in actions if a[0] == "move"]
     renamed = [a for a in moves if a[1] != a[2]]
     aside = [a for a in actions if a[0] == "set aside"]
@@ -155,6 +258,9 @@ def run(src: Path, dst: Path, ui: UI, apply=False, copy=False, on_conflict="rena
     ui.say(f"To move: {len(moves):,} ({len(renamed):,} renamed because a different file has the same name)")
     ui.say(f"Identical, set aside: {len(aside):,}")
     ui.say(f"Same content at a different path: {len(dupes):,} ({'set aside where later' if dedupe == 'remove' else 'listed only'})")
+    if picture_check != "off":
+        n_pic = len([a for a in actions if "same picture as" in a[3]])
+        ui.say(f"Same picture, different metadata: {n_pic:,} (both kept, listed in the report)")
     ui.say(f"Plan: {work / 'merge_plan.csv'}")
     if not actions:
         ui.say("Nothing to merge.")
@@ -188,11 +294,12 @@ def run(src: Path, dst: Path, ui: UI, apply=False, copy=False, on_conflict="rena
              f"- Renamed: {len([r for r in done_rows if r[0] == 'move' and r[1] != r[2]]):,}",
              f"- Set aside in {PENDING_DIR}/merge-{src.name}/: {len([r for r in done_rows if r[0] == 'set aside']):,}",
              f"- Problems: {len(errors):,}", ""]
-    same_pic = [r for r in done_rows if "same picture" in r[3]]
+    same_pic = [r for r in done_rows if "same picture as" in r[3]]
     if same_pic:
         lines += [f"## Same picture, different metadata ({len(same_pic)})", "",
-                  "Both kept. Usually the same photo with different album keywords or edits; delete one if you like.", ""]
-        lines += [f"- {r[2]}: {r[3][len('renamed: '):]}" for r in same_pic] + [""]
+                  "Both kept. Usually the same photo with different album keywords, dates or edits; "
+                  "delete one if you like.", ""]
+        lines += [f"- {r[2]}: {r[3][r[3].index('same picture as'):]}" for r in same_pic] + [""]
     if dupes:
         lines += [f"## Same content at different paths ({len(dupes)})", ""] + [f"- {a}  =  {b}" for a, b in dupes] + [""]
     if errors:
@@ -262,6 +369,9 @@ def main():
     p.add_argument("--copy", action="store_true", help="Copy instead of move (libraries on different drives).")
     p.add_argument("--on-conflict", choices=["rename", "stop"], default="rename")
     p.add_argument("--dedupe-across-paths", choices=["report", "remove"], default="report")
+    p.add_argument("--same-picture-check", choices=["name", "all", "off"], default="name",
+                   help="Find the same picture with different metadata at another path: compare files with the "
+                        "same name (name), every photo and video (all, slow), or skip (off).")
     p.add_argument("--finish", action="store_true", help="Delete set-aside identical files from an earlier merge.")
     p.add_argument("--verbose", action="store_true")
     p.add_argument("--interactive", action="store_true")
@@ -272,7 +382,8 @@ def main():
     if a.finish:
         finish(src, dst, ui, a.apply)
         return
-    ok = run(src, dst, ui, a.apply, a.copy, a.on_conflict, a.dedupe_across_paths)
+    ok = run(src, dst, ui, a.apply, a.copy, a.on_conflict, a.dedupe_across_paths,
+             picture_check=a.same_picture_check)
     raise SystemExit(0 if ok in (True, None) else 1)
 
 

@@ -68,7 +68,7 @@ scripts/make_release.sh                       # dist/keepsake-<version>.zip
 - Tested end to end on Linux with the fake library. Not yet run on a real library, macOS or Windows.
 - Finder aliases (`osascript`) and Windows `.lnk` (PowerShell) are untested.
 - exiftool structural tags that legitimately change on video writes are ignored in the diff (`IGNORE_TAGS` in `s4_embed.py`); real HEIC files may reveal more. Prefer adding narrowly to that list over loosening the check.
-- Merge detects "same picture, different metadata" only for same-path clashes.
+- Merge finds "same picture, different metadata" at other paths only among files with the same name by default; `--same-picture-check all` compares every photo and video but reads all picture data.
 
 ## Decisions log
 

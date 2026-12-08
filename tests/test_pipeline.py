@@ -139,5 +139,71 @@ class MergeTest(unittest.TestCase):
             shutil.rmtree(tmp, ignore_errors=True)
 
 
+    def test_same_picture_different_metadata_at_another_path(self):
+        tmp = Path(tempfile.mkdtemp(prefix="keepsake-merge-pic-"))
+
+        def jpeg(path, color, **tags):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-f", "lavfi", "-i", f"color=c={color}:s=64x48",
+                            "-frames:v", "1", str(path)], check=True)
+            if tags:
+                subprocess.run(["exiftool", "-q", "-overwrite_original", *[f"-{k}={v}" for k, v in tags.items()],
+                                str(path)], check=True)
+
+        def plan(*opts):
+            step("08_merge.py", "--source", str(b), "--dest", str(a), *opts)
+            import csv
+            with open(tmp / "merge B into A.work" / "merge_plan.csv", newline="", encoding="utf-8") as f:
+                return {r["from"]: r for r in csv.DictReader(f)}
+
+        try:
+            a, b = tmp / "A", tmp / "B"
+            # Same picture, date differs, so it sits in another month under the same name.
+            jpeg(a / "2025-01" / "IMG_10.jpg", "red", DateTimeOriginal="2025:01:31 23:00:00")
+            jpeg(b / "2025-02" / "IMG_10.jpg", "red", DateTimeOriginal="2025:02:01 01:00:00")
+            # Same picture under a different name and folder: found only with --same-picture-check all.
+            jpeg(a / "2025-03" / "Album" / "beach.jpg", "blue", **{"XMP-dc:Subject": "Album"})
+            jpeg(b / "2025-03" / "IMG_20.jpg", "blue")
+            # Same name, different picture: not flagged.
+            jpeg(a / "2025-04" / "IMG_30.jpg", "green")
+            jpeg(b / "2025-05" / "IMG_30 (2).jpg", "yellow", **{"XMP-dc:Description": "x"})
+            # Identical bytes at another path: a duplicate, not a metadata difference.
+            jpeg(a / "2025-06" / "IMG_40.jpg", "white")
+            (b / "2025-07").mkdir(parents=True)
+            shutil.copy2(a / "2025-06" / "IMG_40.jpg", b / "2025-07" / "IMG_40.jpg")
+            # Same path, same picture, different metadata: the existing clash check still works.
+            jpeg(a / "2025-08" / "IMG_50.jpg", "purple")
+            jpeg(b / "2025-08" / "IMG_50.jpg", "purple", **{"XMP-dc:Description": "edited"})
+
+            rows = plan()
+            self.assertEqual(rows["2025-02/IMG_10.jpg"]["note"],
+                             "same picture as 2025-01/IMG_10.jpg but different metadata")
+            self.assertEqual(rows["2025-02/IMG_10.jpg"]["to"], "2025-02/IMG_10.jpg", "both kept, nothing renamed")
+            self.assertEqual(rows["2025-03/IMG_20.jpg"]["note"], "")
+            self.assertEqual(rows["2025-05/IMG_30 (2).jpg"]["note"], "")
+            self.assertNotIn("same picture", rows["2025-07/IMG_40.jpg"]["note"])
+            self.assertEqual(rows["2025-08/IMG_50.jpg"]["note"],
+                             "renamed: same picture as 2025-08/IMG_50.jpg but different metadata")
+
+            rows = plan("--same-picture-check", "all")
+            self.assertEqual(rows["2025-03/IMG_20.jpg"]["note"],
+                             "same picture as 2025-03/Album/beach.jpg but different metadata")
+            self.assertEqual(rows["2025-05/IMG_30 (2).jpg"]["note"], "")
+
+            rows = plan("--same-picture-check", "off")
+            self.assertEqual(rows["2025-02/IMG_10.jpg"]["note"], "")
+
+            step("08_merge.py", "--source", str(b), "--dest", str(a), "--apply")
+            self.assertTrue((a / "2025-01" / "IMG_10.jpg").exists())
+            self.assertTrue((a / "2025-02" / "IMG_10.jpg").exists())
+            report = (tmp / "merge B into A.work" / "merge_report.md").read_text(encoding="utf-8")
+            self.assertIn("## Same picture, different metadata (2)", report)
+            self.assertIn("- 2025-02/IMG_10.jpg: same picture as 2025-01/IMG_10.jpg but different metadata", report)
+            self.assertIn("- 2025-08/IMG_50 (2).jpg: same picture as 2025-08/IMG_50.jpg but different metadata",
+                          report)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
 if __name__ == "__main__":
     unittest.main()

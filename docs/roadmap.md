@@ -8,7 +8,7 @@ Keepsake starts as a command-line tool for Google Takeout and grows into a photo
 - [x] Guided interactive tool with resume
 - [ ] Real-world testing on macOS and Windows (HEIC, iPhone and Pixel videos)
 - [ ] Finder alias and Windows shortcut creation tested on their systems
-- [ ] Merge: detect the same picture with different metadata across different paths (not only same-path clashes)
+- [x] Merge: detect the same picture with different metadata across different paths (not only same-path clashes)
 
 ## Next: more sources
 
