@@ -1,0 +1,13 @@
+* text=auto
+*.bat text eol=crlf
+*.sh text eol=lf
+*.command text eol=lf
+*.py text eol=lf
+
+# Left out of release zips (git archive)
+tests/ export-ignore
+.github/ export-ignore
+scripts/ export-ignore
+CLAUDE.md export-ignore
+.gitattributes export-ignore
+.gitignore export-ignore
